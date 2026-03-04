@@ -2,3 +2,6 @@ files.zip
 bin/
 .claude/
 *.zip
+.env
+.env.*
+!.env.example
