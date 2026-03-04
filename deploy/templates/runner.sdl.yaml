@@ -1,0 +1,75 @@
+---
+# ============================================================
+# Akash Actions Runner — SDL Deployment Template
+# ============================================================
+# Deploys a GitHub Actions self-hosted runner on Akash Network.
+#
+# Phase 1 (manual):
+#   1. Replace YOUR_ORG, YOUR_REGISTRATION_TOKEN below
+#   2. Deploy: akash tx deployment create deploy/templates/runner.sdl.yaml --from <wallet>
+#   3. Accept a bid, upload manifest
+#   4. Runner appears in GitHub Settings → Actions → Runners
+#
+# Phase 2+: The controller generates SDL dynamically.
+# ============================================================
+
+version: "2.0"
+
+services:
+  runner:
+    image: ghcr.io/akash-network/akash-actions-runner:latest
+    env:
+      # --- Auth ---
+      # Get token from: GitHub Settings → Actions → Runners → New self-hosted runner
+      - RUNNER_TOKEN=YOUR_REGISTRATION_TOKEN
+
+      # --- Target ---
+      - GITHUB_ORG=YOUR_ORG
+
+      # --- Runner Config ---
+      - GITHUB_URL=https://github.com
+      - RUNNER_NAME=akash-runner-001
+      - RUNNER_LABELS=akash-runner
+      - RUNNER_GROUP=Default
+      - RUNNER_WORKDIR=/home/runner/_work
+
+      # --- Mode ---
+      # pool: persistent runner (default, for pool model)
+      # Remove RUNNER_MODE or set to empty for ephemeral mode
+      - RUNNER_MODE=pool
+
+    expose:
+      # Runner needs outbound HTTPS to GitHub (polls, does not listen)
+      - port: 443
+        proto: tcp
+        to:
+          - global: true
+      # Health check endpoint (for pool manager)
+      - port: 8080
+        proto: tcp
+        to:
+          - global: true
+
+profiles:
+  compute:
+    runner:
+      resources:
+        cpu:
+          units: 4
+        memory:
+          size: 8Gi
+        storage:
+          - size: 20Gi
+
+  placement:
+    akash:
+      pricing:
+        runner:
+          denom: uakt
+          amount: 1000
+
+deployment:
+  runner:
+    akash:
+      profile: runner
+      count: 1

@@ -1,0 +1,37 @@
+name: Test Akash Runner
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  test-on-akash:
+    runs-on: [self-hosted, akash-runner]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System info
+        run: |
+          echo "=== Akash Runner Test ==="
+          echo "Hostname: $(hostname)"
+          echo "OS: $(uname -a)"
+          echo "CPU: $(nproc) cores"
+          echo "Memory: $(free -h | grep Mem | awk '{print $2}')"
+          echo "Disk: $(df -h / | tail -1 | awk '{print $2}')"
+          echo "Runner name: ${RUNNER_NAME:-unknown}"
+          echo "========================="
+
+      - name: Verify tools
+        run: |
+          echo "Git: $(git --version)"
+          echo "Docker: $(docker --version 2>/dev/null || echo 'not available')"
+          echo "Node: $(node --version 2>/dev/null || echo 'not available')"
+          echo "Python: $(python3 --version 2>/dev/null || echo 'not available')"
+
+      - name: Run a simple test
+        run: |
+          echo "Hello from Akash Network!"
+          echo "This CI job is running on decentralized compute."
+          echo "Job completed successfully."

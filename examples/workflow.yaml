@@ -1,0 +1,44 @@
+# ============================================================
+# Example: Using Akash Actions Runner in your workflow
+# ============================================================
+# Just change `runs-on` to use your Akash-backed runners.
+# Everything else works exactly like normal GitHub Actions.
+# ============================================================
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    # This is the only line you change!
+    # Instead of: runs-on: ubuntu-latest
+    runs-on: [self-hosted, akash-runner]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build
