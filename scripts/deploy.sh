@@ -28,6 +28,9 @@ fi
 API_BASE="https://console-api.akash.network/v1"
 DEPOSIT="${DEPOSIT:-5}" # USD deposit amount
 
+# Sanitize env vars (remove trailing whitespace/carriage returns)
+AKASH_API_KEY=$(echo -n "${AKASH_API_KEY:-}" | tr -d '\r\n\t ')
+
 # --- Validate ---
 if [ -z "${AKASH_API_KEY:-}" ]; then
     echo "ERROR: AKASH_API_KEY is not set"
@@ -74,7 +77,7 @@ services:
     image: ghcr.io/baktun14/akash-actions-runner:latest
     env:
       - RUNNER_TOKEN=${RUNNER_TOKEN}
-      - GITHUB_ORG=baktun14
+      - GITHUB_REPOSITORY=baktun14/akash-runner
       - GITHUB_URL=https://github.com
       - RUNNER_NAME=akash-runner-001
       - RUNNER_LABELS=akash-runner,self-hosted,linux,x64
@@ -176,11 +179,14 @@ echo "    Selected provider: $PROVIDER"
 # --- Step 4: Accept bid + create lease + send manifest ---
 echo "==> Accepting bid and creating lease..."
 
+# Use the manifest returned by the deployment API, not the raw SDL
+MANIFEST_JSON=$(echo "$MANIFEST" | jq -Rs .)
+
 LEASE_RESPONSE=$(curl -s -X POST "${API_BASE}/leases" \
     -H "Content-Type: application/json" \
     -H "x-api-key: ${AKASH_API_KEY}" \
     -d "{
-        \"manifest\": ${SDL_JSON},
+        \"manifest\": ${MANIFEST_JSON},
         \"leases\": [{
             \"dseq\": \"${DSEQ}\",
             \"gseq\": ${GSEQ},
