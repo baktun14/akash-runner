@@ -20,8 +20,11 @@
 #   COUNT, CPU, MEMORY, STORAGE                        runner sizing override
 #   BUILDER_COUNT, BUILDER_CPU, BUILDER_MEMORY, BUILDER_STORAGE
 #
-# Picks the cheapest open bid from an audited provider (any provider if none
-# is audited) unless --provider names one. Prints the dseq; close it with
+#   PROVIDER_DOMAIN        default akash.pub: only providers whose host is under
+#                          this domain may win the lease ("" allows any)
+#
+# Picks the cheapest open bid from an audited provider under PROVIDER_DOMAIN
+# unless --provider names one. Prints the dseq; close it with
 #   curl -X DELETE https://console-api.akash.network/v1/deployments/<dseq> -H "x-api-key: $AKASH_API_KEY"
 set -euo pipefail
 
@@ -59,6 +62,7 @@ image_sha="$(git -C "$repo_root" log -1 --format=%H -- docker builder .github/wo
 RUNNER_IMAGE="${RUNNER_IMAGE:-ghcr.io/baktun14/akash-actions-runner:sha-$image_sha}"
 BUILDER_IMAGE="${BUILDER_IMAGE:-ghcr.io/baktun14/akash-actions-runner:builder-sha-$image_sha}"
 GITHUB_ORG="${GITHUB_ORG:-OneCay}"
+PROVIDER_DOMAIN="${PROVIDER_DOMAIN-akash.pub}"
 
 # pool → runner count, cpu, memory, storage, label, mode
 case "$pool" in
@@ -198,10 +202,11 @@ dseq="$(jq -r '.data.dseq // empty' <<<"$created")"
 echo "dseq $dseq; waiting for bids"
 
 bids="[]"
-for _ in $(seq 1 20); do
+# Give slower providers a minute to bid before comparing prices.
+for i in $(seq 1 20); do
   sleep 5
   bids="$(api GET "/v1/bids?dseq=$dseq" | jq -c '[.data[]? | select(.bid.state == "open") | .bid]')"
-  [ "$(jq length <<<"$bids")" -ge 3 ] && break
+  [ "$i" -ge 12 ] && [ "$(jq length <<<"$bids")" -gt 0 ] && break
 done
 [ "$(jq length <<<"$bids")" -gt 0 ] || {
   echo "no bids; closing $dseq" >&2
@@ -218,6 +223,12 @@ table="$(jq -c --argjson p "$providers" '
         price: ($b.price.amount | tonumber), audited: ($info.isAudited // false),
         host: ($info.hostUri // "?") } ]
   | sort_by(.price)' <<<"$bids")"
+if [ -n "$PROVIDER_DOMAIN" ]; then
+  # Hosts look like https://provider.example.akash.pub:8443.
+  table="$(jq -c --arg d "$PROVIDER_DOMAIN" '
+    ($d | gsub("\\."; "\\.")) as $re
+    | map(select(.host | test("^https://([^/:]+\\.)?" + $re + "(:[0-9]+)?/?$")))' <<<"$table")"
+fi
 # uact per block → USD per month (ACT ≈ $1, ~6s blocks)
 jq -r '.[] | "  $\((.price * 432000 / 10000 | floor) / 100)/mo  audited=\(.audited)  \(.host)  \(.provider)"' <<<"$table"
 
@@ -226,7 +237,7 @@ if [ -n "$provider" ]; then
 else
   pick="$(jq -c '(map(select(.audited)) | first) // first' <<<"$table")"
 fi
-[ -n "$pick" ] || { echo "requested provider did not bid; closing $dseq" >&2; api DELETE "/v1/deployments/$dseq" >/dev/null; exit 1; }
+[ -n "$pick" ] || { echo "no bid from ${provider:-a provider under ${PROVIDER_DOMAIN:-any domain}}; closing $dseq" >&2; api DELETE "/v1/deployments/$dseq" >/dev/null; exit 1; }
 echo "accepting $(jq -r .host <<<"$pick")"
 
 lease="$(api POST /v1/leases "$(jq -c --arg d "$dseq" '{leases: [{dseq: $d, gseq: .gseq, oseq: .oseq, provider: .provider}]}' <<<"$pick")")"
