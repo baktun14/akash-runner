@@ -146,8 +146,11 @@ log "labels: $LABELS_JSON → $API"
 while :; do
   reset_job_user
   name="$PREFIX-$(hostname | tail -c 17)-$(date +%s)"
+  # GitHub-hosted runners work in /home/runner/work. The actions cache stores
+  # paths relative to it (setup-bun's ../.bun), and jobs share caches with
+  # GitHub-hosted runs, so the same layout keeps restores where tools expect.
   body="$(jq -nc --arg n "$name" --argjson g "$GROUP_ID" --argjson l "$LABELS_JSON" \
-    '{name: $n, runner_group_id: $g, labels: $l, work_folder: "_work"}')"
+    '{name: $n, runner_group_id: $g, labels: $l, work_folder: "/home/runner/work"}')"
   gh_api POST /generate-jitconfig "$body"
   resp="$GH_BODY"
   if [ "$GH_STATUS" != 201 ]; then
