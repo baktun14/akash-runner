@@ -108,8 +108,12 @@ start_buildkit() {
 }
 
 reset_job_user() {
-  pkill -KILL -u runner 2>/dev/null || true
-  sleep 1
+  # Repeat until nothing of the last job's is left (a fork can race one kill).
+  for _ in $(seq 1 10); do
+    pgrep -u runner >/dev/null || break
+    pkill -KILL -u runner 2>/dev/null || true
+    sleep 0.5
+  done
   find /tmp /var/tmp /dev/shm -mindepth 1 -user runner -delete 2>/dev/null || true
   rm -rf /home/runner
   install -d -o runner -g runner -m 755 /home/runner
@@ -161,15 +165,13 @@ while :; do
   log "registered $name (id $RUNNER_ID); waiting for a job"
 
   # The runner reads --jitconfig from ACTIONS_RUNNER_INPUT_JITCONFIG. Handed
-  # over in a runner-only file, never argv (world-readable in /proc).
-  install -m 600 -o runner -g runner /dev/null /home/runner/.jitconfig
-  printf '%s' "$jit" >/home/runner/.jitconfig
+  # over on stdin: never argv (world-readable in /proc), never a path in a
+  # directory the job user controls.
   # shellcheck disable=SC2016 # expanded by the job user's shell
   runuser -u runner -- env -i "${JOB_ENV[@]}" bash -c '
-    ACTIONS_RUNNER_INPUT_JITCONFIG="$(cat ~/.jitconfig)"
+    IFS= read -r ACTIONS_RUNNER_INPUT_JITCONFIG
     export ACTIONS_RUNNER_INPUT_JITCONFIG
-    rm -f ~/.jitconfig
-    exec ~/actions-runner/run.sh' &
+    exec ~/actions-runner/run.sh </dev/null' <<<"$jit" &
   CHILD=$!
   wait "$CHILD"
   status=$?

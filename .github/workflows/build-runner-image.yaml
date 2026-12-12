@@ -1,8 +1,9 @@
 name: Build Runner Image
 
 on:
+  # Every branch, so a pool can be tried on a branch's sha-<commit> tag
+  # before it merges; `latest` only moves on main.
   push:
-    branches: [main]
     paths:
       - "docker/**"
       - ".github/workflows/build-runner-image.yaml"
@@ -21,6 +22,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -35,7 +38,7 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=sha
+            type=sha,format=long
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build and push
@@ -43,6 +46,9 @@ jobs:
         with:
           context: docker/
           file: docker/Dockerfile.runner
+          platforms: linux/amd64
           push: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
