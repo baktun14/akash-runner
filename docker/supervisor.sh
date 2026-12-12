@@ -23,8 +23,23 @@ set -uo pipefail
 
 log() { echo "[supervisor $(date -u +%FT%TZ)] $*"; }
 
+# Status page on :8080 (Akash needs one global port per deployment). Served
+# by `nobody` from a root-written directory; holds no secrets.
+STATUS_DIR=/srv/status
+JOBS_DONE=0
+status() { # state [runner-name]
+  jq -nc --arg s "$1" --arg r "${2:-}" --arg h "$(hostname)" --argjson j "$JOBS_DONE" \
+    --arg t "$(date -u +%FT%TZ)" '{state: $s, runner: $r, host: $h, jobs_done: $j, since: $t}' \
+    >"$STATUS_DIR/.tmp" && mv "$STATUS_DIR/.tmp" "$STATUS_DIR/index.html"
+}
+install -d -m 755 "$STATUS_DIR"
+status starting
+(cd / && exec runuser -u nobody -- python3 -m http.server 8080 --directory "$STATUS_DIR" >/dev/null 2>&1) &
+
 if [ "${MODE:-runner}" = "probe" ]; then
+  status probing
   /usr/local/bin/probe.sh || true
+  status probed
   log "probe finished; idling"
   exec sleep infinity
 fi
@@ -155,6 +170,7 @@ while :; do
   gh_api POST /generate-jitconfig "$body"
   resp="$GH_BODY"
   if [ "$GH_STATUS" != 201 ]; then
+    status registration-failed
     log "generate-jitconfig failed: HTTP $GH_STATUS $(jq -r '.message? // empty' <<<"$resp" 2>/dev/null); retrying in 60s"
     sleep 60 &
     wait $!
@@ -163,6 +179,7 @@ while :; do
   RUNNER_ID="$(jq -r '.runner.id' <<<"$resp")"
   jit="$(jq -r '.encoded_jit_config' <<<"$resp")"
   log "registered $name (id $RUNNER_ID); waiting for a job"
+  status listening "$name"
 
   # The runner reads --jitconfig from ACTIONS_RUNNER_INPUT_JITCONFIG. Handed
   # over on stdin: never argv (world-readable in /proc), never a path in a
@@ -174,8 +191,10 @@ while :; do
     exec ~/actions-runner/run.sh </dev/null' <<<"$jit" &
   CHILD=$!
   wait "$CHILD"
-  status=$?
+  exit_code=$?
   CHILD=""
   RUNNER_ID=""
-  log "runner $name exited ($status)"
+  JOBS_DONE=$((JOBS_DONE + 1))
+  log "runner $name exited ($exit_code)"
+  status resetting
 done

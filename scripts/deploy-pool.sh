@@ -14,7 +14,7 @@
 #   AKASH_API_KEY or AKASH_API_KEY_FILE       Console API key
 #   GITHUB_RUNNER_TOKEN or GITHUB_RUNNER_TOKEN_FILE  (not needed for probe)
 #   GITHUB_ORG          default OneCay
-#   IMAGE               default ghcr.io/baktun14/akash-actions-runner:sha-<HEAD>
+#   IMAGE               default ghcr.io/baktun14/akash-actions-runner:sha-<last image commit>
 #   COUNT, CPU, MEMORY, STORAGE  override the pool's sizing
 #
 # Picks the cheapest open bid from an audited provider (any provider if none
@@ -46,7 +46,10 @@ AKASH_API_KEY="$(read_secret AKASH_API_KEY)"
 [ -n "$AKASH_API_KEY" ] || { echo "AKASH_API_KEY or AKASH_API_KEY_FILE is required" >&2; exit 1; }
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
-IMAGE="${IMAGE:-ghcr.io/baktun14/akash-actions-runner:sha-$(git -C "$repo_root" rev-parse HEAD)}"
+# The image workflow only runs when docker/ or itself changes, so tag by the
+# last commit that touched either.
+image_sha="$(git -C "$repo_root" log -1 --format=%H -- docker .github/workflows/build-runner-image.yaml)"
+IMAGE="${IMAGE:-ghcr.io/baktun14/akash-actions-runner:sha-$image_sha}"
 GITHUB_ORG="${GITHUB_ORG:-OneCay}"
 
 # pool → count cpu memory storage labels buildkit mode
@@ -85,6 +88,11 @@ services:
       - RUNNER_NAME_PREFIX=akash-$pool
       - ENABLE_BUILDKIT=$BUILDKIT
 $token_env
+    expose:
+      - port: 8080
+        as: 80
+        to:
+          - global: true
 profiles:
   compute:
     runner:
