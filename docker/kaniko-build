@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Client for the build pool's kaniko builder (builder/main.go). Sends the
+# build context, streams the build log, and writes the pushed digest.
+#
+#   kaniko-build --dockerfile docker/Dockerfile.bun --destination REPO:TAG \
+#     [--target T] [--build-arg K=V]... [--label K=V]... [--cache-repo REPO] \
+#     [--digest-file PATH] [CONTEXT_DIR]
+#
+# Env: KANIKO_BUILDER_URL, KANIKO_BUILDER_TOKEN (set by the runner supervisor).
+# Registry credentials come from $DOCKER_CONFIG/config.json (docker/login-action
+# writes it); only the destination registry's entry is sent.
+#
+# The context honours .dockerignore on the builder side (kaniko reads it), but
+# .git never leaves the runner. A busy or restarting builder is retried for up
+# to KANIKO_WAIT_SECONDS (default 1800).
+set -euo pipefail
+
+: "${KANIKO_BUILDER_URL:?KANIKO_BUILDER_URL is not set; this runner has no kaniko builder}"
+: "${KANIKO_BUILDER_TOKEN:?KANIKO_BUILDER_TOKEN is not set}"
+
+dockerfile="" destination="" target="" cache_repo="" digest_file="" context="."
+build_args=() labels=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dockerfile) dockerfile="$2"; shift 2 ;;
+    --destination) destination="$2"; shift 2 ;;
+    --target) target="$2"; shift 2 ;;
+    --build-arg) build_args+=("$2"); shift 2 ;;
+    --label) labels+=("$2"); shift 2 ;;
+    --cache-repo) cache_repo="$2"; shift 2 ;;
+    --digest-file) digest_file="$2"; shift 2 ;;
+    -*) echo "kaniko-build: unknown flag $1" >&2; exit 2 ;;
+    *) context="$1"; shift ;;
+  esac
+done
+[ -n "$dockerfile" ] && [ -n "$destination" ] || { echo "kaniko-build: --dockerfile and --destination are required" >&2; exit 2; }
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+kv_json() { # K=V... → JSON object
+  if [ $# -eq 0 ]; then echo '{}'; return; fi
+  printf '%s\n' "$@" | jq -Rn '[inputs | capture("^(?<k>[^=]+)=(?<v>.*)$") | {(.k): .v}] | add // {}'
+}
+
+registry="${destination%%/*}"
+config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
+docker_config='{}'
+if [ -f "$config" ]; then
+  docker_config="$(jq -c --arg r "$registry" '{auths: {($r): (.auths[$r] // empty)}}' "$config")"
+fi
+
+jq -nc \
+  --arg dockerfile "$dockerfile" --arg destination "$destination" \
+  --arg target "$target" --arg cacheRepo "$cache_repo" \
+  --argjson buildArgs "$(kv_json ${build_args[@]+"${build_args[@]}"})" \
+  --argjson labels "$(kv_json ${labels[@]+"${labels[@]}"})" \
+  --argjson dockerConfig "$docker_config" \
+  '{dockerfile: $dockerfile, destination: $destination, target: $target,
+    cacheRepo: $cacheRepo, buildArgs: $buildArgs, labels: $labels,
+    dockerConfig: $dockerConfig}' >"$work/spec.json"
+
+# Headers go through a file so neither the token nor the registry
+# credentials ever sit in curl's argv.
+{
+  printf 'Authorization: Bearer %s\n' "$KANIKO_BUILDER_TOKEN"
+  printf 'X-Build-Spec: %s\n' "$(base64 -w0 <"$work/spec.json")"
+} >"$work/headers"
+chmod 600 "$work/headers" "$work/spec.json"
+
+tar -C "$context" --exclude=./.git -czf "$work/context.tar.gz" .
+echo "kaniko-build: context $(du -h "$work/context.tar.gz" | cut -f1) → $KANIKO_BUILDER_URL"
+
+deadline=$((SECONDS + ${KANIKO_WAIT_SECONDS:-1800}))
+while :; do
+  code="$(curl -sS -o /dev/null -w '%{http_code}' "$KANIKO_BUILDER_URL/healthz" 2>/dev/null || true)"
+  if [ "$code" = 200 ]; then
+    # -N: stream the log as it comes. --fail-with-body: a 503 (busy) still
+    # prints why.
+    set +e
+    curl -sS -N --fail-with-body -X POST "$KANIKO_BUILDER_URL/build" \
+      -H @"$work/headers" -H "Content-Type: application/gzip" \
+      --data-binary @"$work/context.tar.gz" | tee "$work/log"
+    curl_status=${PIPESTATUS[0]}
+    set -e
+    if grep -q '^::builder-result:: ' "$work/log"; then
+      break
+    fi
+    if [ "$curl_status" -ne 22 ] || ! grep -qx busy "$work/log"; then
+      echo "kaniko-build: builder connection failed (curl $curl_status) before a result" >&2
+      exit 1
+    fi
+  fi
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    echo "kaniko-build: no free builder after ${KANIKO_WAIT_SECONDS:-1800}s" >&2
+    exit 1
+  fi
+  echo "kaniko-build: builder busy or restarting (HTTP ${code:-none}); retrying in 15s"
+  sleep 15
+done
+
+result="$(grep '^::builder-result:: ' "$work/log" | tail -1 | sed 's/^::builder-result:: //')"
+exit_code="$(jq -r '.exitCode' <<<"$result")"
+if [ "$exit_code" != 0 ]; then
+  echo "kaniko-build: build failed: $(jq -r '.error // "exit \(.exitCode)"' <<<"$result")" >&2
+  exit 1
+fi
+digest="$(jq -r '.digest' <<<"$result")"
+echo "kaniko-build: pushed $destination@$digest"
+[ -n "$digest_file" ] && printf '%s\n' "$digest" >"$digest_file"
+exit 0

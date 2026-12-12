@@ -1,21 +1,24 @@
 #!/usr/bin/env bash
 # Deploys a runner pool to Akash through the Console API (managed wallet).
 #
-#   scripts/deploy-pool.sh <pool> [--provider akash1...] [--dry-run]
+#   scripts/deploy-pool.sh <ci|build|probe> [--provider akash1...] [--dry-run]
 #
-# Pools (see pool_settings below):
-#   ci     PR checks and tests. No BuildKit.
-#   build  Image builds, promote, deploy. Rootless BuildKit with a warm cache.
+# Pools:
+#   ci     PR checks, tests, lint, security scans. Runners only.
+#   build  Image builds, promote, deploy. Runners plus kaniko `builder`
+#          services they reach at http://builder:9000 (kaniko-build).
 #   probe  No GitHub registration: reports what the provider allows
-#          (seccomp, no_new_privs, user namespaces) and tries a BuildKit build
-#          and a Postgres start, then idles. Read it with scripts/lease-logs.ts.
+#          (seccomp, no_new_privs, user namespaces) and starts Postgres, then
+#          idles. Read it with scripts/lease-logs.ts.
 #
 # Env:
-#   AKASH_API_KEY or AKASH_API_KEY_FILE       Console API key
-#   GITHUB_RUNNER_TOKEN or GITHUB_RUNNER_TOKEN_FILE  (not needed for probe)
-#   GITHUB_ORG          default OneCay
-#   IMAGE               default ghcr.io/baktun14/akash-actions-runner:sha-<last image commit>
-#   COUNT, CPU, MEMORY, STORAGE  override the pool's sizing
+#   AKASH_API_KEY or AKASH_API_KEY_FILE               Console API key
+#   GITHUB_RUNNER_TOKEN or GITHUB_RUNNER_TOKEN_FILE   (not needed for probe)
+#   GITHUB_ORG             default OneCay
+#   RUNNER_IMAGE, BUILDER_IMAGE
+#                          default ghcr.io/baktun14/akash-actions-runner:{,builder-}sha-<last image commit>
+#   COUNT, CPU, MEMORY, STORAGE                        runner sizing override
+#   BUILDER_COUNT, BUILDER_CPU, BUILDER_MEMORY, BUILDER_STORAGE
 #
 # Picks the cheapest open bid from an audited provider (any provider if none
 # is audited) unless --provider names one. Prints the dseq; close it with
@@ -42,57 +45,108 @@ read_secret() { # NAME → value from $NAME or the file in $NAME_FILE
   fi
 }
 
-AKASH_API_KEY="$(read_secret AKASH_API_KEY)"
-[ -n "$AKASH_API_KEY" ] || { echo "AKASH_API_KEY or AKASH_API_KEY_FILE is required" >&2; exit 1; }
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+api_key="$(read_secret AKASH_API_KEY)"
+[ -n "$api_key" ] || { echo "AKASH_API_KEY or AKASH_API_KEY_FILE is required" >&2; exit 1; }
+printf 'x-api-key: %s\n' "$api_key" >"$work/auth"
+chmod 600 "$work/auth"
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
-# The image workflow only runs when docker/ or itself changes, so tag by the
-# last commit that touched either.
-image_sha="$(git -C "$repo_root" log -1 --format=%H -- docker .github/workflows/build-runner-image.yaml)"
-IMAGE="${IMAGE:-ghcr.io/baktun14/akash-actions-runner:sha-$image_sha}"
+# The image workflow only runs when its inputs change, so tag by the last
+# commit that touched them.
+image_sha="$(git -C "$repo_root" log -1 --format=%H -- docker builder .github/workflows/build-runner-image.yaml)"
+RUNNER_IMAGE="${RUNNER_IMAGE:-ghcr.io/baktun14/akash-actions-runner:sha-$image_sha}"
+BUILDER_IMAGE="${BUILDER_IMAGE:-ghcr.io/baktun14/akash-actions-runner:builder-sha-$image_sha}"
 GITHUB_ORG="${GITHUB_ORG:-OneCay}"
 
-# pool → count cpu memory storage labels buildkit mode
+# pool → runner count, cpu, memory, storage, label, mode
 case "$pool" in
-  ci)    defaults=(2 4 8Gi 40Gi akash-ci false runner) ;;
-  build) defaults=(2 4 12Gi 100Gi akash-build true runner) ;;
-  probe) defaults=(1 2 4Gi 20Gi akash-probe true probe) ;;
+  ci)    defaults=(2 4 8Gi 40Gi akash-ci runner) ;;
+  build) defaults=(2 2 4Gi 20Gi akash-build runner) ;;
+  probe) defaults=(1 2 4Gi 20Gi akash-probe probe) ;;
   *) echo "unknown pool: $pool" >&2; exit 2 ;;
 esac
 COUNT="${COUNT:-${defaults[0]}}"
 CPU="${CPU:-${defaults[1]}}"
 MEMORY="${MEMORY:-${defaults[2]}}"
 STORAGE="${STORAGE:-${defaults[3]}}"
-LABELS="${defaults[4]}"
-BUILDKIT="${defaults[5]}"
-MODE="${defaults[6]}"
+LABEL="${defaults[4]}"
+MODE="${defaults[5]}"
+BUILDER_COUNT="${BUILDER_COUNT:-2}"
+BUILDER_CPU="${BUILDER_CPU:-4}"
+BUILDER_MEMORY="${BUILDER_MEMORY:-12Gi}"
+BUILDER_STORAGE="${BUILDER_STORAGE:-60Gi}"
 
-token_env=""
+runner_secrets=""
 if [ "$MODE" = runner ]; then
   token="$(read_secret GITHUB_RUNNER_TOKEN)"
   [ -n "$token" ] || { echo "GITHUB_RUNNER_TOKEN or GITHUB_RUNNER_TOKEN_FILE is required" >&2; exit 1; }
-  # Console stores env values encrypted (no sealedSecrets sent), so the token
-  # never comes back from a GET; only the provider's container sees it.
-  token_env="      - GITHUB_RUNNER_TOKEN=$token"
+  # Console stores env values encrypted (no sealedSecrets sent), so neither
+  # token ever comes back from a GET; only the provider's containers see them.
+  runner_secrets="      - GITHUB_RUNNER_TOKEN=$token"
+fi
+
+builder_service="" builder_profile="" builder_pricing="" builder_deployment=""
+if [ "$pool" = build ]; then
+  builder_token="$(openssl rand -hex 24)"
+  runner_secrets+=$'\n'"      - KANIKO_BUILDER_URL=http://builder:9000"$'\n'"      - KANIKO_BUILDER_TOKEN=$builder_token"
+  builder_service="$(cat <<YAML
+  builder:
+    image: $BUILDER_IMAGE
+    env:
+      - BUILDER_TOKEN=$builder_token
+    expose:
+      - port: 9000
+        to:
+          - service: runner
+YAML
+)"
+  builder_profile="$(cat <<YAML
+    builder:
+      resources:
+        cpu:
+          units: $BUILDER_CPU
+          attributes:
+            arch: amd64
+        memory:
+          size: $BUILDER_MEMORY
+        storage:
+          - size: $BUILDER_STORAGE
+YAML
+)"
+  builder_pricing="$(cat <<YAML
+        builder:
+          denom: uact
+          amount: 100000
+YAML
+)"
+  builder_deployment="$(cat <<YAML
+  builder:
+    dcloud:
+      profile: builder
+      count: $BUILDER_COUNT
+YAML
+)"
 fi
 
 sdl="$(cat <<SDL
 version: "2.0"
 services:
   runner:
-    image: $IMAGE
+    image: $RUNNER_IMAGE
     env:
       - MODE=$MODE
       - GITHUB_ORG=$GITHUB_ORG
-      - RUNNER_LABELS=$LABELS
+      - RUNNER_LABELS=$LABEL
       - RUNNER_NAME_PREFIX=akash-$pool
-      - ENABLE_BUILDKIT=$BUILDKIT
-$token_env
+$runner_secrets
     expose:
       - port: 8080
         as: 80
         to:
           - global: true
+$builder_service
 profiles:
   compute:
     runner:
@@ -105,30 +159,36 @@ profiles:
           size: $MEMORY
         storage:
           - size: $STORAGE
+$builder_profile
   placement:
     dcloud:
       pricing:
         runner:
           denom: uact
           amount: 100000
+$builder_pricing
 deployment:
   runner:
     dcloud:
       profile: runner
       count: $COUNT
+$builder_deployment
 SDL
 )"
+# Drop the blank lines the optional blocks leave behind.
+sdl="$(grep -v '^$' <<<"$sdl")"
 
-echo "pool $pool: ${COUNT}x ${CPU} CPU / $MEMORY / $STORAGE, labels $LABELS, buildkit $BUILDKIT"
-echo "image $IMAGE"
+echo "pool $pool: runners ${COUNT}x ${CPU} CPU / $MEMORY / $STORAGE, label $LABEL"
+[ "$pool" = build ] && echo "  builders ${BUILDER_COUNT}x ${BUILDER_CPU} CPU / $BUILDER_MEMORY / $BUILDER_STORAGE"
+echo "images $RUNNER_IMAGE"
+[ "$pool" = build ] && echo "       $BUILDER_IMAGE"
 if $dry_run; then
-  # shellcheck disable=SC2001
-  sed 's/GITHUB_RUNNER_TOKEN=.*/GITHUB_RUNNER_TOKEN=<redacted>/' <<<"$sdl"
+  sed -E 's/((GITHUB_RUNNER|KANIKO_BUILDER|BUILDER)_TOKEN)=.*/\1=<redacted>/' <<<"$sdl"
   exit 0
 fi
 
 api() { # METHOD PATH [JSON]
-  curl -sS -X "$1" "$API$2" -H "x-api-key: $AKASH_API_KEY" \
+  curl -sS -X "$1" "$API$2" -H @"$work/auth" \
     ${3:+-H "Content-Type: application/json" --data "$3"}
 }
 
@@ -150,7 +210,7 @@ done
 }
 
 addrs="$(jq -r '[.[].id.provider] | join(",")' <<<"$bids")"
-providers="$(curl -sS "$API/v1/providers?addresses=$addrs" | jq -c '[.[] | {owner, hostUri, isAudited, region: (.ipRegion // .location // "")}]')"
+providers="$(curl -sS "$API/v1/providers?addresses=$addrs" | jq -c '[.[] | {owner, hostUri, isAudited}]')"
 table="$(jq -c --argjson p "$providers" '
   [ .[] | . as $b
     | ($p | map(select(.owner == $b.id.provider)) | first // {}) as $info
@@ -174,8 +234,8 @@ jq -e '.data // .deployment // .leases' <<<"$lease" >/dev/null 2>&1 || echo "lea
 
 for _ in $(seq 1 60); do
   sleep 5
-  status="$(api GET "/v1/deployments/$dseq" | jq -c '.data.leases[0].status.services.runner // empty | {available, total}')"
+  status="$(api GET "/v1/deployments/$dseq" | jq -c '.data.leases[0].status.services // empty | map_values({available, total})')"
   [ -n "$status" ] && echo "  $status"
-  [ -n "$status" ] && [ "$(jq '.available == .total' <<<"$status")" = true ] && break
+  [ -n "$status" ] && [ "$(jq 'all(.[]; .available == .total)' <<<"$status")" = true ] && break
 done
 echo "dseq=$dseq provider=$(jq -r .provider <<<"$pick")"

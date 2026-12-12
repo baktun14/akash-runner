@@ -1,25 +1,22 @@
 # GitHub Actions runner for Akash: one job per registration (JIT, ephemeral).
 #
-# Akash containers are unprivileged, so there is no Docker daemon here. What
-# replaces it:
-#   - Image builds: a rootless BuildKit daemon (started by the supervisor when
-#     ENABLE_BUILDKIT=true) that `docker buildx` reaches with the remote driver
-#     at $BUILDKIT_HOST. docker CLI + buildx are installed without a daemon;
-#     `docker login` and `buildx imagetools` talk to registries directly.
+# Akash containers are unprivileged (no_new_privs, no user namespaces, no
+# mounts), so there is no Docker daemon and no BuildKit here. Instead:
+#   - Image builds: `kaniko-build` sends the context to the build pool's
+#     kaniko builder service (docker/Dockerfile.builder). docker CLI + buildx
+#     are installed without a daemon: `docker login` and `buildx imagetools`
+#     talk to registries directly.
 #   - Service containers (Postgres for tests): Postgres 16 + PostGIS +
 #     pgvector are installed as plain binaries; a job starts its own cluster.
 #
 # Processes:
-#   root     supervisor.sh: holds the GitHub token, mints a JIT config per job,
-#            resets the job user's home between jobs. Jobs cannot read it.
-#   runner   (1001) runs the job. No sudo.
-#   buildkit (1002) runs rootless buildkitd, reachable on 127.0.0.1:1234.
+#   root    supervisor.sh: holds the GitHub token, mints a JIT config per job,
+#           resets the job user's home between jobs. Jobs cannot read it.
+#   runner  (1001) runs the job. No sudo.
 FROM ubuntu:24.04
 
 ARG TARGETARCH
 ARG RUNNER_VERSION=2.339.0
-ARG BUILDKIT_VERSION=0.35.2
-ARG ROOTLESSKIT_VERSION=3.4.0
 ARG HELM_VERSION=3.22.2
 ARG YQ_VERSION=4.54.3
 ARG ZIZMOR_VERSION=1.33.1
@@ -36,13 +33,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       jq unzip zip xz-utils zstd tar gzip bzip2 \
       build-essential pkg-config python3 python3-pip python3-venv pipx \
       procps psmisc iproute2 iputils-ping dnsutils netcat-openbsd \
-      uidmap libcap2-bin tzdata locales libicu74 shellcheck \
-    && rm -rf /var/lib/apt/lists/* \
-    # Ubuntu ships newuidmap/newgidmap setuid, and that build fails to write
-    # uid_map in a container (EPERM). File capabilities work (Alpine does it).
-    && chmod u-s /usr/bin/newuidmap /usr/bin/newgidmap \
-    && setcap cap_setuid=ep /usr/bin/newuidmap \
-    && setcap cap_setgid=ep /usr/bin/newgidmap
+      tzdata locales libicu74 shellcheck \
+    && rm -rf /var/lib/apt/lists/*
 
 # Postgres 16 + PostGIS 3 + pgvector (PGDG). No default cluster: each job
 # initdb's its own into $RUNNER_TEMP.
@@ -70,24 +62,20 @@ RUN install -m 0755 -d /etc/apt/keyrings \
       gh \
     && rm -rf /var/lib/apt/lists/*
 
-# Single binaries: helm, yq, zizmor, BuildKit, RootlessKit.
+# Single binaries: helm, yq, zizmor.
 RUN case "$TARGETARCH" in \
-      amd64) rk_arch=x86_64 ;; \
-      arm64) rk_arch=aarch64 ;; \
+      amd64) zz_arch=x86_64 ;; \
+      arm64) zz_arch=aarch64 ;; \
       *) echo "unsupported arch $TARGETARCH" >&2; exit 1 ;; \
     esac \
     && curl -fsSL "https://get.helm.sh/helm-v${HELM_VERSION}-linux-${TARGETARCH}.tar.gz" | tar -xz -C /usr/local/bin --strip-components=1 "linux-${TARGETARCH}/helm" \
     && curl -fsSL -o /usr/local/bin/yq "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_${TARGETARCH}" && chmod +x /usr/local/bin/yq \
-    && curl -fsSL "https://github.com/zizmorcore/zizmor/releases/download/v${ZIZMOR_VERSION}/zizmor-${rk_arch}-unknown-linux-gnu.tar.gz" | tar -xz -C /usr/local/bin zizmor \
-    && curl -fsSL "https://github.com/moby/buildkit/releases/download/v${BUILDKIT_VERSION}/buildkit-v${BUILDKIT_VERSION}.linux-${TARGETARCH}.tar.gz" | tar -xz -C /usr/local \
-    && curl -fsSL "https://github.com/rootless-containers/rootlesskit/releases/download/v${ROOTLESSKIT_VERSION}/rootlesskit-${rk_arch}.tar.gz" | tar -xz -C /usr/local/bin \
-    && helm version --short && yq --version && zizmor --version && buildkitd --version && rootlesskit --version
+    && curl -fsSL "https://github.com/zizmorcore/zizmor/releases/download/v${ZIZMOR_VERSION}/zizmor-${zz_arch}-unknown-linux-gnu.tar.gz" | tar -xz -C /usr/local/bin zizmor \
+    && helm version --short && yq --version && zizmor --version
 
 # Users. runner gets no sudo: the supervisor (root) holds the GitHub token.
 RUN userdel -r ubuntu 2>/dev/null || true \
-    && groupadd -g 1001 runner && useradd -m -u 1001 -g runner -s /bin/bash runner \
-    && groupadd -g 1002 buildkit && useradd -m -u 1002 -g buildkit -s /bin/bash buildkit \
-    && echo "buildkit:100000:65536" >/etc/subuid && echo "buildkit:100000:65536" >/etc/subgid
+    && groupadd -g 1001 runner && useradd -m -u 1001 -g runner -s /bin/bash runner
 
 # The runner itself, kept pristine under /opt; the supervisor copies it into
 # the job user's home before each job.
@@ -97,6 +85,6 @@ RUN case "$TARGETARCH" in amd64) arch=x64 ;; arm64) arch=arm64 ;; esac \
     && /opt/actions-runner/bin/installdependencies.sh \
     && rm -rf /var/lib/apt/lists/*
 
-COPY supervisor.sh buildkitd.sh probe.sh /usr/local/bin/
+COPY supervisor.sh probe.sh kaniko-build /usr/local/bin/
 
 ENTRYPOINT ["/usr/local/bin/supervisor.sh"]

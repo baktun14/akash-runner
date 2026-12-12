@@ -1,7 +1,7 @@
 #!/bin/bash
-# Reports what this provider's containers allow, then tries the two things
-# the runner needs: a rootless BuildKit build with RUN + chown, and a
-# Postgres cluster with PostGIS + pgvector. Run with MODE=probe.
+# Reports what this provider's containers allow (no_new_privs, seccomp,
+# AppArmor, user namespaces) and starts a Postgres cluster with PostGIS +
+# pgvector the way CI does. Run with MODE=probe.
 set -uo pipefail
 say() { echo "[probe] $*"; }
 
@@ -11,27 +11,6 @@ grep -E '^(Seccomp|NoNewPrivs|CapEff|CapBnd):' /proc/self/status | sed 's/^/[pro
 say "apparmor: $(cat /proc/self/attr/current 2>/dev/null || echo n/a)"
 say "max_user_namespaces: $(cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo n/a)"
 say "apparmor_restrict_unprivileged_userns: $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo n/a)"
-if runuser -u buildkit -- unshare -U -r true 2>/tmp/unshare.err; then say "unshare -U (as buildkit): ok"; else say "unshare -U (as buildkit): FAIL $(cat /tmp/unshare.err)"; fi
-
-say "--- buildkit"
-install -d -o buildkit -g buildkit /home/buildkit/.run
-runuser -u buildkit -- /usr/local/bin/buildkitd.sh tcp://127.0.0.1:1234 >/tmp/buildkitd.log 2>&1 &
-ok=""
-for _ in $(seq 1 60); do
-  buildctl --addr tcp://127.0.0.1:1234 debug workers >/dev/null 2>&1 && { ok=1; break; }
-  sleep 1
-done
-if [ -n "$ok" ]; then
-  ctx="$(mktemp -d)"
-  printf 'FROM alpine:3.22\nRUN apk add --no-cache libstdc++ && adduser -D -u 1001 app && echo hi >/hello && chown app /hello\n' >"$ctx/Dockerfile"
-  if buildctl --addr tcp://127.0.0.1:1234 build --frontend dockerfile.v0 --local context="$ctx" --local dockerfile="$ctx" >/tmp/build.log 2>&1; then
-    say "buildkit build: OK"
-  else
-    say "buildkit build: FAIL"; tail -20 /tmp/build.log | sed 's/^/[probe]   /'
-  fi
-else
-  say "buildkitd: FAILED TO START"; tail -20 /tmp/buildkitd.log | sed 's/^/[probe]   /'
-fi
 
 say "--- postgres"
 pgdir="$(runuser -u runner -- mktemp -d)"

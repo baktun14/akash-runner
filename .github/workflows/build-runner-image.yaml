@@ -1,17 +1,21 @@
-name: Build Runner Image
+name: Build Runner Images
+
+# One public package, ghcr.io/<owner>/akash-actions-runner, two images:
+#   sha-<commit>          the runner (docker/Dockerfile.runner)
+#   builder-sha-<commit>  the build pool's kaniko builder
+# (one package, so the builder is public without a trip to package settings).
+#
+# Tagged on every branch, so a pool can be tried on a branch before it
+# merges; `latest` / `builder-latest` only move on main. Built together so one
+# commit always names a matching pair (scripts/deploy-pool.sh deploys by it).
 
 on:
-  # Every branch, so a pool can be tried on a branch's sha-<commit> tag
-  # before it merges; `latest` only moves on main.
   push:
     paths:
       - "docker/**"
+      - "builder/**"
       - ".github/workflows/build-runner-image.yaml"
   workflow_dispatch:
-
-env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository_owner }}/akash-actions-runner
 
 jobs:
   build-and-push:
@@ -19,6 +23,17 @@ jobs:
     permissions:
       contents: read
       packages: write
+    strategy:
+      matrix:
+        include:
+          - name: runner
+            prefix: ""
+            context: docker/
+            file: docker/Dockerfile.runner
+          - name: builder
+            prefix: builder-
+            context: .
+            file: docker/Dockerfile.builder
 
     steps:
       - uses: actions/checkout@v4
@@ -28,7 +43,7 @@ jobs:
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
-          registry: ${{ env.REGISTRY }}
+          registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
@@ -36,19 +51,21 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          images: ghcr.io/${{ github.repository_owner }}/akash-actions-runner
           tags: |
-            type=sha,format=long
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,format=long,prefix=${{ matrix.prefix }}sha-
+            type=raw,value=${{ matrix.prefix }}latest,enable={{is_default_branch}}
+
+      - uses: docker/setup-buildx-action@v3
 
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
-          context: docker/
-          file: docker/Dockerfile.runner
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
           platforms: linux/amd64
           push: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,scope=${{ matrix.name }},mode=max
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

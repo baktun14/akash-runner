@@ -17,7 +17,8 @@
 #                        are always added)
 #   RUNNER_NAME_PREFIX   default akash
 #   RUNNER_GROUP_ID      org runner group id, default 1 (Default)
-#   ENABLE_BUILDKIT      true → start rootless buildkitd, export BUILDKIT_HOST
+#   KANIKO_BUILDER_URL   the build pool's builder service (http://builder:9000);
+#   KANIKO_BUILDER_TOKEN passed to jobs for `kaniko-build`
 #   MODE                 probe → run probe.sh, then idle (for debugging a provider)
 set -uo pipefail
 
@@ -102,26 +103,6 @@ remove_stale_runners() {
   done
 }
 
-BUILDKIT_ADDR="tcp://127.0.0.1:1234"
-start_buildkit() {
-  install -d -o buildkit -g buildkit /home/buildkit/.run
-  (
-    while :; do
-      runuser -u buildkit -- /usr/local/bin/buildkitd.sh "$BUILDKIT_ADDR"
-      log "buildkitd exited ($?); restarting in 5s"
-      sleep 5
-    done
-  ) &
-  for _ in $(seq 1 60); do
-    if buildctl --addr "$BUILDKIT_ADDR" debug workers >/dev/null 2>&1; then
-      log "buildkitd ready at $BUILDKIT_ADDR"
-      return 0
-    fi
-    sleep 1
-  done
-  log "WARNING: buildkitd not ready after 60s; image builds will fail (see buildkitd log above)"
-}
-
 reset_job_user() {
   # Repeat until nothing of the last job's is left (a fork can race one kill).
   for _ in $(seq 1 10); do
@@ -154,10 +135,10 @@ JOB_PATH=/usr/lib/postgresql/16/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/us
 JOB_ENV=(HOME=/home/runner USER=runner LOGNAME=runner SHELL=/bin/bash LANG=C.UTF-8
   PATH="$JOB_PATH" ImageOS=ubuntu24 AKASH_RUNNER=1)
 
-if [ "${ENABLE_BUILDKIT:-false}" = "true" ]; then
-  start_buildkit
-  JOB_ENV+=(BUILDKIT_HOST="$BUILDKIT_ADDR")
+if [ -n "${KANIKO_BUILDER_URL:-}" ]; then
+  JOB_ENV+=(KANIKO_BUILDER_URL="$KANIKO_BUILDER_URL" KANIKO_BUILDER_TOKEN="${KANIKO_BUILDER_TOKEN:-}")
 fi
+unset KANIKO_BUILDER_TOKEN
 
 remove_stale_runners
 log "labels: $LABELS_JSON → $API"

@@ -20,31 +20,35 @@ The token stays in a root-only file. Jobs can't read it, and the JIT config
 reaches the runner on stdin, never argv. Offline runners from dead replicas
 are removed on startup, and a replica deregisters its runner on SIGTERM.
 
-Akash containers are unprivileged, so there is **no Docker daemon**:
+Akash containers are unprivileged: `no_new_privs`, no user namespaces, and
+on most providers AppArmor denies `mount`. So there is **no Docker daemon and
+no BuildKit** (both need namespaces or mounts):
 
-| Needed for | Instead of Docker |
+| Needed for | Instead |
 | --- | --- |
-| Image builds | Rootless BuildKit (`ENABLE_BUILDKIT=true`) on `tcp://127.0.0.1:1234`, exported as `BUILDKIT_HOST`. Use `docker/setup-buildx-action` with `driver: remote`. `docker login` and `buildx imagetools` work without a daemon. |
+| Image builds | `kaniko-build` sends the context to the build pool's `builder` service: [kaniko](https://github.com/osscontainertools/kaniko) behind a small HTTP front end (`builder/`). kaniko runs RUN steps directly as root in its own container, which Akash allows. Layer cache goes to a registry (`--cache-repo`). |
+| Registry login, retagging | docker CLI + buildx without a daemon: `docker login` and `buildx imagetools` talk to registries directly. |
 | Postgres in tests | Postgres 16 + PostGIS + pgvector binaries. Start a cluster with `initdb`/`pg_ctl` under `$RUNNER_TEMP`. |
 | Container actions | Not supported. Use a binary instead (zizmor ships in the image). |
 
-Rootless BuildKit needs a provider whose containers aren't `no_new_privs`
-and allow user namespaces (Kubernetes' default unconfined seccomp). Check a
-provider with the probe pool first.
+kaniko doesn't support every Dockerfile feature: `COPY --parents` is ignored
+(list files explicitly) and `RUN --mount=type=cache` is skipped. A failed
+build may leave the builder's filesystem dirty, so the builder exits after
+one and Akash restarts it from the image.
 
-Also in the image: docker CLI + buildx, gcloud (kubectl, GKE auth plugin),
-helm 3, gh, yq, jq, shellcheck, zizmor, build-essential, python3.
+Also in the runner image: docker CLI + buildx, gcloud (kubectl, GKE auth
+plugin), helm 3, gh, yq, jq, shellcheck, zizmor, build-essential, python3.
 
 ## Pools
 
-| Pool | Label | Default size | BuildKit |
-| --- | --- | --- | --- |
-| `ci` | `akash-ci` | 2 × 4 CPU / 8 GiB / 40 GiB | no |
-| `build` | `akash-build` | 2 × 4 CPU / 12 GiB / 100 GiB | yes, cache kept across jobs |
-| `probe` | (none) | 1 × 2 CPU / 4 GiB | runs `probe.sh`, registers nothing |
+| Pool | Label | Default size |
+| --- | --- | --- |
+| `ci` | `akash-ci` | 2 runners × 4 CPU / 8 GiB / 40 GiB |
+| `build` | `akash-build` | 2 runners × 2 CPU / 4 GiB, plus 2 kaniko builders × 4 CPU / 12 GiB / 60 GiB at `http://builder:9000` |
+| `probe` | (none) | 1 × 2 CPU / 4 GiB: runs `probe.sh`, registers nothing |
 
 Builds and deploys hold cloud credentials, so they get their own pool: a PR
-job never shares a container (or the BuildKit cache) with them.
+job never shares a container with them.
 
 ## Deploy
 
@@ -60,16 +64,17 @@ scripts/deploy-pool.sh ci --provider akash1...
 scripts/deploy-pool.sh build --provider akash1...
 ```
 
-The image is `ghcr.io/baktun14/akash-actions-runner:sha-<commit>`, built by
-`.github/workflows/build-runner-image.yaml` on every push (`latest` on main).
+Images are `ghcr.io/baktun14/akash-actions-runner:sha-<commit>` (runner) and
+`:builder-sha-<commit>` (builder), built by
+`.github/workflows/build-runner-image.yaml` on every push.
 `.github/workflows/test-akash-runner.yaml` is a manual smoke test for a pool.
 
-Run one locally (needs unconfined seccomp, like a Kubernetes pod):
+Run one locally:
 
 ```bash
 docker build -f docker/Dockerfile.runner -t akash-runner:dev docker/
-docker run --rm --security-opt seccomp=unconfined -e GITHUB_RUNNER_TOKEN \
-  -e GITHUB_REPOSITORY=owner/repo -e RUNNER_LABELS=local-test -e ENABLE_BUILDKIT=true akash-runner:dev
+docker run --rm -e GITHUB_RUNNER_TOKEN -e GITHUB_REPOSITORY=owner/repo \
+  -e RUNNER_LABELS=local-test akash-runner:dev
 ```
 
 The Go controller under `cmd/` and `internal/` is an earlier autoscaling
