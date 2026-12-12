@@ -1,105 +1,76 @@
 # Akash Actions Runner
 
-Run GitHub Actions on decentralized compute. One line change, significantly cheaper.
+GitHub Actions self-hosted runners on [Akash](https://akash.network), for
+jobs that would otherwise spend GitHub-hosted minutes.
 
 ```yaml
-# Before (GitHub hosted — $0.012/min)
-runs-on: ubuntu-latest
-
-# After (Akash decentralized cloud — ~$0.001-0.005/min)
-runs-on: [self-hosted, akash-runner]
+runs-on: akash-ci   # a pool's label
 ```
 
-## What is this?
+## How it works
 
-A controller that manages a pool of GitHub Actions self-hosted runners on [Akash Network](https://akash.network) — a decentralized compute marketplace where providers compete on price.
+Each Akash replica runs `docker/supervisor.sh` as PID 1. It loops:
 
-**Why?**
-- **Cost**: Akash compute is 3-10x cheaper than cloud providers
-- **Decentralized**: No single point of failure, no vendor lock-in
-- **Simple**: Change one line in your workflow
-- **Open**: Fully open source
+1. Mints a [just-in-time runner config](https://docs.github.com/en/rest/actions/self-hosted-runners#create-configuration-for-a-just-in-time-runner-for-an-organization)
+   with a fine-grained token.
+2. Runs exactly one job as the `runner` user (no sudo).
+3. Kills what the job left running, wipes its home and temp files, repeats.
 
-## Architecture
+The token stays in a root-only file. Jobs can't read it, and the JIT config
+reaches the runner on stdin, never argv. Offline runners from dead replicas
+are removed on startup, and a replica deregisters its runner on SIGTERM.
 
-```
-GitHub Actions → akash-actions-controller → Pool of warm Akash leases
-  (job queued)     (manages runner pool)      (runners pick up jobs)
-```
+Akash containers are unprivileged, so there is **no Docker daemon**:
 
-The controller uses GitHub's [Scale Set Client](https://github.com/actions/scaleset) to watch for queued jobs, then dispatches them to a pool of warm Akash deployments. Runners stay alive between jobs for fast pickup. Job isolation is handled via container hooks (Docker-in-Docker).
+| Needed for | Instead of Docker |
+| --- | --- |
+| Image builds | Rootless BuildKit (`ENABLE_BUILDKIT=true`) on `tcp://127.0.0.1:1234`, exported as `BUILDKIT_HOST`. Use `docker/setup-buildx-action` with `driver: remote`. `docker login` and `buildx imagetools` work without a daemon. |
+| Postgres in tests | Postgres 16 + PostGIS + pgvector binaries. Start a cluster with `initdb`/`pg_ctl` under `$RUNNER_TEMP`. |
+| Container actions | Not supported. Use a binary instead (zizmor ships in the image). |
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the full technical design.
+Rootless BuildKit needs a provider whose containers aren't `no_new_privs`
+and allow user namespaces (Kubernetes' default unconfined seccomp). Check a
+provider with the probe pool first.
 
-## Status
+Also in the image: docker CLI + buildx, gcloud (kubectl, GKE auth plugin),
+helm 3, gh, yq, jq, shellcheck, zizmor, build-essential, python3.
 
-Under active development — Phase 1 (manual proof of concept).
+## Pools
 
-## Quick Start (Phase 1 — Manual)
+| Pool | Label | Default size | BuildKit |
+| --- | --- | --- | --- |
+| `ci` | `akash-ci` | 2 × 4 CPU / 8 GiB / 40 GiB | no |
+| `build` | `akash-build` | 2 × 4 CPU / 12 GiB / 100 GiB | yes, cache kept across jobs |
+| `probe` | (none) | 1 × 2 CPU / 4 GiB | runs `probe.sh`, registers nothing |
 
-### Prerequisites
-- Docker
-- [Akash CLI](https://docs.akash.network/guides/cli)
-- AKT tokens (testnet for dev, mainnet for production)
-- GitHub Personal Access Token with `repo` scope
+Builds and deploys hold cloud credentials, so they get their own pool: a PR
+job never shares a container (or the BuildKit cache) with them.
 
-### 1. Build the runner image
+## Deploy
+
+The GitHub token is fine-grained: resource owner = the org, permission
+*Organization → Self-hosted runners: read and write*, nothing else.
+
 ```bash
-make runner-image
-make push-image
+export AKASH_API_KEY_FILE=~/path/to/akash-key GITHUB_RUNNER_TOKEN_FILE=~/path/to/gh-token
+
+scripts/deploy-pool.sh probe               # check a provider first
+bun scripts/lease-logs.ts <dseq>           # read the probe's report
+scripts/deploy-pool.sh ci --provider akash1...
+scripts/deploy-pool.sh build --provider akash1...
 ```
 
-### 2. Configure and deploy to Akash
+The image is `ghcr.io/baktun14/akash-actions-runner:sha-<commit>`, built by
+`.github/workflows/build-runner-image.yaml` on every push (`latest` on main).
+`.github/workflows/test-akash-runner.yaml` is a manual smoke test for a pool.
+
+Run one locally (needs unconfined seccomp, like a Kubernetes pod):
+
 ```bash
-# Edit deploy/templates/runner.sdl.yaml with your GitHub org and runner token
-# Then deploy:
-make deploy-manual
+docker build -f docker/Dockerfile.runner -t akash-runner:dev docker/
+docker run --rm --security-opt seccomp=unconfined -e GITHUB_RUNNER_TOKEN \
+  -e GITHUB_REPOSITORY=owner/repo -e RUNNER_LABELS=local-test -e ENABLE_BUILDKIT=true akash-runner:dev
 ```
 
-### 3. Use in your workflow
-```yaml
-jobs:
-  build:
-    runs-on: [self-hosted, akash-runner]
-    steps:
-      - uses: actions/checkout@v4
-      - run: npm test
-```
-
-## Roadmap
-
-- [x] Architecture design
-- [x] Runner Docker image (persistent pool mode)
-- [x] Controller scaffold (pool manager, provisioner, listener)
-- [x] Akash SDL template
-- [ ] Phase 1: Manual deployment proof of concept
-- [ ] Phase 2: Automated pool controller with Scale Set Client
-- [ ] Phase 3: Production hardening + GPU runner support
-- [ ] Phase 4: GitHub App, dashboard, managed service
-
-## Project Structure
-
-```
-akash-actions-runner/
-├── cmd/controller/main.go           # CLI entrypoint
-├── internal/
-│   ├── config/config.go             # Configuration (env vars)
-│   ├── listener/listener.go         # GitHub Scale Set listener
-│   ├── pool/manager.go              # Runner pool manager
-│   └── provisioner/
-│       ├── provisioner.go           # Akash lease lifecycle
-│       └── sdl.go                   # SDL template generation
-├── docker/
-│   ├── Dockerfile.runner            # Runner image
-│   └── entrypoint.sh               # Runner entrypoint
-├── deploy/templates/runner.sdl.yaml # Akash deployment template
-├── examples/workflow.yaml           # Example GitHub Actions workflow
-├── go.mod
-├── Makefile
-├── ARCHITECTURE.md
-└── README.md
-```
-
-## License
-
-MIT
+The Go controller under `cmd/` and `internal/` is an earlier autoscaling
+sketch and isn't used by the pools above.
