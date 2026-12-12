@@ -64,6 +64,12 @@ scripts/deploy-pool.sh ci --provider akash1...
 scripts/deploy-pool.sh build --provider akash1...
 ```
 
+Swap the GitHub token of a running pool (new token, or the old one expired):
+
+```bash
+GITHUB_RUNNER_TOKEN_FILE=~/path/to/new-token scripts/rotate-token.sh <dseq>
+```
+
 Images are `ghcr.io/baktun14/akash-actions-runner:sha-<commit>` (runner) and
 `:builder-sha-<commit>` (builder), built by
 `.github/workflows/build-runner-image.yaml` on every push.
