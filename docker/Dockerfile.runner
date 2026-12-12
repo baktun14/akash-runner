@@ -87,8 +87,7 @@ RUN case "$TARGETARCH" in \
 RUN userdel -r ubuntu 2>/dev/null || true \
     && groupadd -g 1001 runner && useradd -m -u 1001 -g runner -s /bin/bash runner \
     && groupadd -g 1002 buildkit && useradd -m -u 1002 -g buildkit -s /bin/bash buildkit \
-    && echo "buildkit:100000:65536" >/etc/subuid && echo "buildkit:100000:65536" >/etc/subgid \
-    && install -d -o runner -g runner /opt/hostedtoolcache
+    && echo "buildkit:100000:65536" >/etc/subuid && echo "buildkit:100000:65536" >/etc/subgid
 
 # The runner itself, kept pristine under /opt; the supervisor copies it into
 # the job user's home before each job.

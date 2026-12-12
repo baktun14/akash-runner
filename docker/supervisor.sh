@@ -52,25 +52,35 @@ printf 'Authorization: Bearer %s\n' "$GITHUB_RUNNER_TOKEN" >"$SECRETS/auth-heade
 chmod 600 "$SECRETS/auth-header"
 unset GITHUB_RUNNER_TOKEN
 
-gh_api() { # method path-or-url [json-body] → body on stdout, HTTP status in $GH_STATUS
+# gh_api METHOD PATH-OR-URL [JSON] → status in $GH_STATUS, body in $GH_BODY.
+# Not meant for $(...): the variables must land in this shell.
+GH_BODY=""
+GH_STATUS=""
+gh_api() {
   local method="$1" url="$2" body="${3:-}" out
   [[ "$url" == https://* ]] || url="$API$url"
-  out="$(curl -sS -w '\n%{http_code}' -X "$method" "$url" \
+  if out="$(curl -sS -w '\n%{http_code}' -X "$method" "$url" \
     -H @"$SECRETS/auth-header" -H "Accept: application/vnd.github+json" \
-    -H "X-GitHub-Api-Version: 2022-11-28" ${body:+-H "Content-Type: application/json" --data "$body"})" || { GH_STATUS=000; return 1; }
-  GH_STATUS="${out##*$'\n'}"
-  printf '%s' "${out%$'\n'*}"
+    -H "X-GitHub-Api-Version: 2022-11-28" ${body:+-H "Content-Type: application/json" --data "$body"})"; then
+    GH_STATUS="${out##*$'\n'}"
+    GH_BODY="${out%$'\n'*}"
+  else
+    GH_STATUS=000
+    GH_BODY=""
+  fi
 }
 
 # Offline runners of ours are leftovers from containers that died mid-wait.
 remove_stale_runners() {
-  local page=1 body ids
+  local page=1 body ids id
   while :; do
-    body="$(gh_api GET "?per_page=100&page=$page")" || return 0
+    gh_api GET "?per_page=100&page=$page"
     [ "$GH_STATUS" = 200 ] || { log "listing runners failed: HTTP $GH_STATUS"; return 0; }
+    body="$GH_BODY"
     ids="$(jq -r --arg p "$PREFIX-" '.runners[] | select(.status == "offline" and (.name | startswith($p))) | .id' <<<"$body")"
     for id in $ids; do
-      gh_api DELETE "/$id" >/dev/null && log "removed stale runner $id (HTTP $GH_STATUS)"
+      gh_api DELETE "/$id"
+      log "removed stale runner $id (HTTP $GH_STATUS)"
     done
     [ "$(jq '.runners | length' <<<"$body")" -lt 100 ] && return 0
     page=$((page + 1))
@@ -114,7 +124,7 @@ shutdown() {
   log "shutting down"
   [ -n "$CHILD" ] && kill -TERM "$CHILD" 2>/dev/null && wait "$CHILD" 2>/dev/null
   if [ -n "$RUNNER_ID" ]; then
-    gh_api DELETE "/$RUNNER_ID" >/dev/null
+    gh_api DELETE "/$RUNNER_ID"
     log "deregistered runner $RUNNER_ID (HTTP $GH_STATUS)"
   fi
   exit 0
@@ -123,8 +133,7 @@ trap shutdown TERM INT
 
 JOB_PATH=/usr/lib/postgresql/16/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 JOB_ENV=(HOME=/home/runner USER=runner LOGNAME=runner SHELL=/bin/bash LANG=C.UTF-8
-  PATH="$JOB_PATH" ImageOS=ubuntu24 AKASH_RUNNER=1
-  RUNNER_TOOL_CACHE=/opt/hostedtoolcache AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache)
+  PATH="$JOB_PATH" ImageOS=ubuntu24 AKASH_RUNNER=1)
 
 if [ "${ENABLE_BUILDKIT:-false}" = "true" ]; then
   start_buildkit
@@ -139,7 +148,8 @@ while :; do
   name="$PREFIX-$(hostname | tail -c 17)-$(date +%s)"
   body="$(jq -nc --arg n "$name" --argjson g "$GROUP_ID" --argjson l "$LABELS_JSON" \
     '{name: $n, runner_group_id: $g, labels: $l, work_folder: "_work"}')"
-  resp="$(gh_api POST /generate-jitconfig "$body")"
+  gh_api POST /generate-jitconfig "$body"
+  resp="$GH_BODY"
   if [ "$GH_STATUS" != 201 ]; then
     log "generate-jitconfig failed: HTTP $GH_STATUS $(jq -r '.message? // empty' <<<"$resp" 2>/dev/null); retrying in 60s"
     sleep 60 &
@@ -150,8 +160,16 @@ while :; do
   jit="$(jq -r '.encoded_jit_config' <<<"$resp")"
   log "registered $name (id $RUNNER_ID); waiting for a job"
 
-  runuser -u runner -- env -i "${JOB_ENV[@]}" \
-    /home/runner/actions-runner/run.sh --jitconfig "$jit" &
+  # The runner reads --jitconfig from ACTIONS_RUNNER_INPUT_JITCONFIG. Handed
+  # over in a runner-only file, never argv (world-readable in /proc).
+  install -m 600 -o runner -g runner /dev/null /home/runner/.jitconfig
+  printf '%s' "$jit" >/home/runner/.jitconfig
+  # shellcheck disable=SC2016 # expanded by the job user's shell
+  runuser -u runner -- env -i "${JOB_ENV[@]}" bash -c '
+    ACTIONS_RUNNER_INPUT_JITCONFIG="$(cat ~/.jitconfig)"
+    export ACTIONS_RUNNER_INPUT_JITCONFIG
+    rm -f ~/.jitconfig
+    exec ~/actions-runner/run.sh' &
   CHILD=$!
   wait "$CHILD"
   status=$?
