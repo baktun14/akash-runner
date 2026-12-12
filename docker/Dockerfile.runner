@@ -1,55 +1,90 @@
-FROM ubuntu:22.04
+# GitHub Actions runner for Akash: one job per registration (JIT, ephemeral).
+#
+# Akash containers are unprivileged (no_new_privs, no user namespaces, no
+# mounts), so there is no Docker daemon and no BuildKit here. Instead:
+#   - Image builds: `kaniko-build` sends the context to the build pool's
+#     kaniko builder service (docker/Dockerfile.builder). docker CLI + buildx
+#     are installed without a daemon: `docker login` and `buildx imagetools`
+#     talk to registries directly.
+#   - Service containers (Postgres for tests): Postgres 16 + PostGIS +
+#     pgvector are installed as plain binaries; a job starts its own cluster.
+#
+# Processes:
+#   root    supervisor.sh: holds the GitHub token, mints a JIT config per job,
+#           resets the job user's home between jobs. Jobs cannot read it.
+#   runner  (1001) runs the job. No sudo.
+FROM ubuntu:24.04
 
-ARG RUNNER_VERSION=2.321.0
-ARG TARGETARCH=x64
+ARG TARGETARCH
+ARG RUNNER_VERSION=2.339.0
+ARG HELM_VERSION=3.22.2
+ARG YQ_VERSION=4.54.3
+ARG ZIZMOR_VERSION=1.33.1
 
-ENV DEBIAN_FRONTEND=noninteractive
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8
 
-# Install dependencies + Docker for DinD job isolation
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# Base tooling, roughly what jobs expect from ubuntu-latest.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
-    ca-certificates \
-    git \
-    jq \
-    sudo \
-    unzip \
-    wget \
-    zip \
-    build-essential \
-    libssl-dev \
-    libffi-dev \
-    python3 \
-    python3-pip \
-    nodejs \
-    npm \
-    docker.io \
-    iptables \
+      ca-certificates curl wget gnupg lsb-release \
+      git git-lfs openssh-client rsync \
+      jq unzip zip xz-utils zstd tar gzip bzip2 \
+      build-essential pkg-config python3 python3-pip python3-venv pipx \
+      procps psmisc iproute2 iputils-ping dnsutils netcat-openbsd \
+      tzdata locales libicu74 shellcheck \
     && rm -rf /var/lib/apt/lists/*
 
-# Create runner user with docker access
-RUN useradd -m -s /bin/bash runner \
-    && usermod -aG sudo,docker runner \
-    && echo "runner ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
+# Postgres 16 + PostGIS 3 + pgvector (PGDG). No default cluster: each job
+# initdb's its own into $RUNNER_TEMP.
+RUN install -d /usr/share/postgresql-common/pgdg \
+    && curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+    && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" >/etc/apt/sources.list.d/pgdg.list \
+    && install -d /etc/postgresql-common \
+    && echo "create_main_cluster = false" >/etc/postgresql-common/createcluster.conf \
+    && apt-get update && apt-get install -y --no-install-recommends \
+      postgresql-16 postgresql-16-postgis-3 postgresql-16-pgvector postgresql-client-16 \
+    && rm -rf /var/lib/apt/lists/*
 
-# Install GitHub Actions runner
-WORKDIR /home/runner
-RUN curl -o actions-runner.tar.gz -L \
-    "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-${TARGETARCH}-${RUNNER_VERSION}.tar.gz" \
-    && tar xzf actions-runner.tar.gz \
-    && rm actions-runner.tar.gz \
-    && ./bin/installdependencies.sh
+# docker CLI + buildx plugin only (no daemon), Google Cloud CLI with kubectl
+# and the GKE auth plugin, GitHub CLI.
+RUN install -m 0755 -d /etc/apt/keyrings \
+    && curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc \
+    && echo "deb [arch=${TARGETARCH} signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" >/etc/apt/sources.list.d/docker.list \
+    && curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor -o /etc/apt/keyrings/cloud.google.gpg \
+    && echo "deb [signed-by=/etc/apt/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main" >/etc/apt/sources.list.d/google-cloud-sdk.list \
+    && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli.gpg \
+    && echo "deb [arch=${TARGETARCH} signed-by=/etc/apt/keyrings/githubcli.gpg] https://cli.github.com/packages stable main" >/etc/apt/sources.list.d/github-cli.list \
+    && apt-get update && apt-get install -y --no-install-recommends \
+      docker-ce-cli docker-buildx-plugin \
+      google-cloud-cli google-cloud-cli-gke-gcloud-auth-plugin kubectl \
+      gh \
+    && rm -rf /var/lib/apt/lists/*
 
-COPY entrypoint.sh /home/runner/entrypoint.sh
-RUN chmod +x /home/runner/entrypoint.sh
+# Single binaries: helm, yq, zizmor.
+RUN case "$TARGETARCH" in \
+      amd64) zz_arch=x86_64 ;; \
+      arm64) zz_arch=aarch64 ;; \
+      *) echo "unsupported arch $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://get.helm.sh/helm-v${HELM_VERSION}-linux-${TARGETARCH}.tar.gz" | tar -xz -C /usr/local/bin --strip-components=1 "linux-${TARGETARCH}/helm" \
+    && curl -fsSL -o /usr/local/bin/yq "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_${TARGETARCH}" && chmod +x /usr/local/bin/yq \
+    && curl -fsSL "https://github.com/zizmorcore/zizmor/releases/download/v${ZIZMOR_VERSION}/zizmor-${zz_arch}-unknown-linux-gnu.tar.gz" | tar -xz -C /usr/local/bin zizmor \
+    && helm version --short && yq --version && zizmor --version
 
-RUN chown -R runner:runner /home/runner
+# Users. runner gets no sudo: the supervisor (root) holds the GitHub token.
+RUN userdel -r ubuntu 2>/dev/null || true \
+    && groupadd -g 1001 runner && useradd -m -u 1001 -g runner -s /bin/bash runner
 
-# Health check endpoint (used by pool manager)
-HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-    CMD curl -f http://localhost:8080/health || exit 1
+# The runner itself, kept pristine under /opt; the supervisor copies it into
+# the job user's home before each job.
+RUN case "$TARGETARCH" in amd64) arch=x64 ;; arm64) arch=arm64 ;; esac \
+    && mkdir -p /opt/actions-runner \
+    && curl -fsSL "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-${arch}-${RUNNER_VERSION}.tar.gz" | tar -xz -C /opt/actions-runner \
+    && /opt/actions-runner/bin/installdependencies.sh \
+    && rm -rf /var/lib/apt/lists/*
 
-EXPOSE 8080
+COPY supervisor.sh probe.sh kaniko-build /usr/local/bin/
 
-USER runner
-
-ENTRYPOINT ["/home/runner/entrypoint.sh"]
+ENTRYPOINT ["/usr/local/bin/supervisor.sh"]
